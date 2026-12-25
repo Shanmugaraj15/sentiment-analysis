@@ -251,3 +251,157 @@ def get_storage_stats() -> Dict[str, Any]:
             "negative_percentage": 0,
             "neutral_percentage": 0,
         }
+
+def get_storage_sentiment_analytics() -> Dict[str, Any]:
+    """Computes sentiment breakdown, timeline trend, and confidence histogram from local persistence."""
+    try:
+        with _get_connection() as conn:
+            # Distribution
+            dist_cur = conn.execute("SELECT sentiment, COUNT(*) as cnt FROM predictions GROUP BY sentiment")
+            distribution = {row["sentiment"].capitalize(): row["cnt"] for row in dist_cur.fetchall() if row["sentiment"]}
+
+            # Trend by date
+            trend_cur = conn.execute("""
+                SELECT 
+                    SUBSTR(created_at, 1, 10) as date_val,
+                    SUM(CASE WHEN LOWER(sentiment) = 'positive' THEN 1 ELSE 0 END) as positive,
+                    SUM(CASE WHEN LOWER(sentiment) = 'neutral' THEN 1 ELSE 0 END) as neutral,
+                    SUM(CASE WHEN LOWER(sentiment) = 'negative' THEN 1 ELSE 0 END) as negative,
+                    COUNT(*) as total
+                FROM predictions
+                GROUP BY date_val
+                ORDER BY date_val ASC
+                LIMIT 14
+            """)
+            trend = [
+                {
+                    "date": row["date_val"] or datetime.utcnow().strftime("%Y-%m-%d"),
+                    "positive": row["positive"] or 0,
+                    "neutral": row["neutral"] or 0,
+                    "negative": row["negative"] or 0,
+                    "total": row["total"] or 0
+                }
+                for row in trend_cur.fetchall()
+            ]
+
+            # Confidence distribution
+            conf_cur = conn.execute("""
+                SELECT 
+                    CASE 
+                        WHEN confidence >= 0.9 THEN '90-100%'
+                        WHEN confidence >= 0.8 THEN '80-90%'
+                        WHEN confidence >= 0.7 THEN '70-80%'
+                        WHEN confidence >= 0.6 THEN '60-70%'
+                        WHEN confidence >= 0.5 THEN '50-60%'
+                        ELSE '0-50%'
+                    END as conf_range,
+                    COUNT(*) as cnt
+                FROM predictions
+                GROUP BY conf_range
+            """)
+            confidence_distribution = [
+                {"range": row["conf_range"], "count": row["cnt"]}
+                for row in conf_cur.fetchall()
+            ]
+
+            return {
+                "distribution": distribution,
+                "trend": trend,
+                "confidence_distribution": confidence_distribution
+            }
+    except Exception as e:
+        logger.error(f"Error calculating storage sentiment analytics: {e}", exc_info=True)
+        return {
+            "distribution": {},
+            "trend": [],
+            "confidence_distribution": []
+        }
+
+def get_storage_emotion_analytics() -> Dict[str, Any]:
+    """Computes fine-grained emotion distribution from local persistence."""
+    try:
+        with _get_connection() as conn:
+            emo_cur = conn.execute("""
+                SELECT 
+                    emotion,
+                    COUNT(*) as cnt,
+                    ROUND(AVG(confidence), 4) as avg_conf
+                FROM predictions
+                WHERE emotion IS NOT NULL AND emotion != ''
+                GROUP BY emotion
+                ORDER BY cnt DESC
+                LIMIT 10
+            """)
+            emotions = [
+                {
+                    "emotion": row["emotion"].capitalize(),
+                    "count": row["cnt"],
+                    "avg_confidence": float(row["avg_conf"] or 0.0)
+                }
+                for row in emo_cur.fetchall()
+            ]
+            return {"emotions": emotions}
+    except Exception as e:
+        logger.error(f"Error calculating storage emotion analytics: {e}", exc_info=True)
+        return {"emotions": []}
+
+def get_storage_aspect_analytics() -> Dict[str, Any]:
+    """Computes aggregated aspect sentiment statistics from local persistence."""
+    try:
+        with _get_connection() as conn:
+            cur = conn.execute("SELECT aspects FROM predictions WHERE aspects IS NOT NULL AND aspects != '[]' AND aspects != ''")
+            rows = cur.fetchall()
+
+        aspect_map: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            try:
+                aspect_list = json.loads(row["aspects"])
+                if isinstance(aspect_list, list):
+                    for a in aspect_list:
+                        if not isinstance(a, dict):
+                            continue
+                        aspect_name = a.get("aspect", "").strip()
+                        if not aspect_name:
+                            continue
+                        sent = a.get("sentiment", "Neutral").capitalize()
+                        conf = float(a.get("confidence", 0.0))
+
+                        if aspect_name not in aspect_map:
+                            aspect_map[aspect_name] = {
+                                "aspect": aspect_name,
+                                "count": 0,
+                                "positive": 0,
+                                "negative": 0,
+                                "neutral": 0,
+                                "confs": []
+                            }
+                        entry = aspect_map[aspect_name]
+                        entry["count"] += 1
+                        if sent == "Positive":
+                            entry["positive"] += 1
+                        elif sent == "Negative":
+                            entry["negative"] += 1
+                        else:
+                            entry["neutral"] += 1
+                        entry["confs"].append(conf)
+            except Exception:
+                continue
+
+        sorted_aspects = sorted(aspect_map.values(), key=lambda x: x["count"], reverse=True)[:15]
+        aspects_res = []
+        for item in sorted_aspects:
+            avg_c = round(sum(item["confs"]) / len(item["confs"]), 4) if item["confs"] else 0.0
+            aspects_res.append({
+                "aspect": item["aspect"],
+                "count": item["count"],
+                "positive": item["positive"],
+                "negative": item["negative"],
+                "neutral": item["neutral"],
+                "avg_confidence": avg_c
+            })
+
+        return {"aspects": aspects_res}
+    except Exception as e:
+        logger.error(f"Error calculating storage aspect analytics: {e}", exc_info=True)
+        return {"aspects": []}
+

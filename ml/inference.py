@@ -1,8 +1,11 @@
 import time
 import gc
+import logging
 import torch
 from typing import Dict, List, Optional
 from ml.preprocess import clean_text
+
+logger = logging.getLogger("SentixInference")
 
 # Crucial for CPU servers (Render):
 # Prevent PyTorch from spawning excess threads that inflate memory and cause CPU contention.

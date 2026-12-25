@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from typing import Optional, Tuple, List, Dict, Any
@@ -44,33 +45,17 @@ class Database:
 
     @property
     def is_connected(self) -> bool:
-        return self._is_connected and self._db is not None
+        return bool(self._is_connected and self._db is not None and self.client is not None)
 
     @property
     def db(self) -> Optional[AsyncIOMotorDatabase]:
-        try:
-            if self._db is not None and self._is_connected:
-                return self._db
-
-            if self._stateless:
-                return None
-
-            raw_url = getattr(settings, "MONGODB_URL", "")
-            if not is_valid_mongodb_url(raw_url):
-                self._stateless = True
-                self._is_connected = False
-                return None
-
-            self.client = AsyncIOMotorClient(raw_url.strip(), serverSelectionTimeoutMS=1000)
-            self._db = self.client[settings.DATABASE_NAME]
+        """
+        Returns connected database object.
+        If MongoDB is offline or disconnected, immediately returns None without blocking.
+        """
+        if self._is_connected and self._db is not None:
             return self._db
-        except Exception as e:
-            logger.warning(f"MongoDB connection initialization error: {e}. Operating in persistent fallback mode.")
-            self.client = None
-            self._db = None
-            self._stateless = True
-            self._is_connected = False
-            return None
+        return None
 
     @db.setter
     def db(self, value):
@@ -84,15 +69,17 @@ class Database:
     async def ping_mongo(self) -> bool:
         """Pings MongoDB to determine if the cluster is actively reachable."""
         try:
+            raw_url = getattr(settings, "MONGODB_URL", "")
+            if not is_valid_mongodb_url(raw_url):
+                self._is_connected = False
+                self._stateless = True
+                return False
+
             if self.client is None:
-                raw_url = getattr(settings, "MONGODB_URL", "")
-                if not is_valid_mongodb_url(raw_url):
-                    self._is_connected = False
-                    return False
                 self.client = AsyncIOMotorClient(raw_url.strip(), serverSelectionTimeoutMS=1000)
                 self._db = self.client[settings.DATABASE_NAME]
             
-            await self.client.admin.command('ping')
+            await asyncio.wait_for(self.client.admin.command('ping'), timeout=1.0)
             self._is_connected = True
             self._stateless = False
             return True
@@ -109,7 +96,7 @@ async def connect_to_mongo():
     is_prod = (getattr(settings, "ENVIRONMENT", "") or "").lower() == "production"
     
     if not is_valid_mongodb_url(mongo_url):
-        logger.info("No valid MongoDB URL provided. Operating with persistent local storage.")
+        logger.info("No valid MongoDB URL configured. Operating reliably with persistent local storage.")
         db_instance.client = None
         db_instance._db = None
         db_instance._stateless = True
@@ -118,20 +105,20 @@ async def connect_to_mongo():
 
     cleaned_url = mongo_url.strip()
     if is_prod and "localhost" in cleaned_url:
-        logger.info("Localhost MongoDB specified in production. Operating with persistent local storage.")
+        logger.info("Localhost MongoDB specified in production environment. Operating with persistent local storage.")
         db_instance.client = None
         db_instance._db = None
         db_instance._stateless = True
         db_instance._is_connected = False
         return
 
-    logger.info("Connecting to MongoDB...")
+    logger.info("Attempting connection to MongoDB cluster...")
     try:
         db_instance.client = AsyncIOMotorClient(cleaned_url, serverSelectionTimeoutMS=1500)
         db_instance._db = db_instance.client[settings.DATABASE_NAME]
         
         # Ping with short timeout so it never blocks startup
-        await db_instance.client.admin.command('ping')
+        await asyncio.wait_for(db_instance.client.admin.command('ping'), timeout=1.5)
         
         # Create indexes for optimal querying
         await db_instance._db["predictions"].create_index([("created_at", -1)])
@@ -141,10 +128,18 @@ async def connect_to_mongo():
         await db_instance._db["model_metrics"].create_index([("model_name", 1)], unique=True)
         db_instance._is_connected = True
         db_instance._stateless = False
-        logger.info("MongoDB connected and indexes verified successfully.")
+        logger.info("MongoDB cluster connected and verified successfully.")
     except Exception as e:
-        logger.warning(f"MongoDB connection could not be established ({e}). Operating with persistent local storage.")
+        logger.warning(f"MongoDB connection could not be established ({e}). Seamlessly operating with persistent local storage.")
+        if db_instance.client is not None:
+            try:
+                db_instance.client.close()
+            except Exception:
+                pass
+        db_instance.client = None
+        db_instance._db = None
         db_instance._is_connected = False
+        db_instance._stateless = True
 
 async def close_mongo_connection():
     if db_instance.client:
@@ -171,11 +166,11 @@ async def persist_prediction(doc: Dict[str, Any]) -> str:
     doc["id"] = pred_id
 
     # 2. If MongoDB is available, also persist to MongoDB
-    if db_instance._is_connected and db_instance.client is not None and db_instance._db is not None:
+    if db_instance.is_connected and db_instance._db is not None:
         try:
             mongo_doc = dict(doc)
             mongo_doc["_id"] = pred_id
-            await db_instance._db["predictions"].insert_one(mongo_doc)
+            await asyncio.wait_for(db_instance._db["predictions"].insert_one(mongo_doc), timeout=2.0)
         except Exception as e:
             logger.warning(f"Could not write to MongoDB collection: {e}. Local persistence succeeded.")
             db_instance._is_connected = False
@@ -197,7 +192,7 @@ async def fetch_predictions(
     If MongoDB is unavailable, gracefully reads from persistent local storage.
     """
     is_mongo = False
-    if db_instance._is_connected and db_instance.client is not None and db_instance._db is not None:
+    if db_instance.is_connected and db_instance._db is not None:
         try:
             filter_query: Dict[str, Any] = {}
             if sentiment and sentiment.lower() != "all":
@@ -210,9 +205,9 @@ async def fetch_predictions(
             sort_direction = -1 if order.lower() == "desc" else 1
             skip = max(0, (page - 1) * limit)
 
-            total = await db_instance._db["predictions"].count_documents(filter_query)
+            total = await asyncio.wait_for(db_instance._db["predictions"].count_documents(filter_query), timeout=2.0)
             cursor = db_instance._db["predictions"].find(filter_query).sort(sort_by, sort_direction).skip(skip).limit(limit)
-            docs = await cursor.to_list(length=limit)
+            docs = await asyncio.wait_for(cursor.to_list(length=limit), timeout=2.0)
 
             results = []
             for d in docs:
@@ -259,15 +254,14 @@ async def fetch_predictions(
 
 async def fetch_prediction_by_id(pred_id: str) -> Tuple[Optional[Dict[str, Any]], bool]:
     """Fetches single prediction by ID with MongoDB or local storage fallback."""
-    if db_instance._is_connected and db_instance.client is not None and db_instance._db is not None:
+    if db_instance.is_connected and db_instance._db is not None:
         try:
-            query = {"_id": pred_id}
             try:
                 query = {"$or": [{"_id": ObjectId(pred_id)}, {"_id": pred_id}, {"id": pred_id}]}
             except Exception:
                 query = {"$or": [{"_id": pred_id}, {"id": pred_id}]}
 
-            doc = await db_instance._db["predictions"].find_one(query)
+            doc = await asyncio.wait_for(db_instance._db["predictions"].find_one(query), timeout=2.0)
             if doc:
                 doc["id"] = str(doc.get("_id") or doc.get("id"))
                 if "_id" in doc:
@@ -284,29 +278,30 @@ async def fetch_prediction_by_id(pred_id: str) -> Tuple[Optional[Dict[str, Any]]
 async def remove_prediction(pred_id: str) -> Tuple[bool, bool]:
     """Removes single prediction from both MongoDB and local storage."""
     deleted_mongo = False
-    if db_instance._is_connected and db_instance.client is not None and db_instance._db is not None:
+    if db_instance.is_connected and db_instance._db is not None:
         try:
             try:
-                res = await db_instance._db["predictions"].delete_one({"$or": [{"_id": ObjectId(pred_id)}, {"_id": pred_id}, {"id": pred_id}]})
+                query = {"$or": [{"_id": ObjectId(pred_id)}, {"_id": pred_id}, {"id": pred_id}]}
             except Exception:
-                res = await db_instance._db["predictions"].delete_one({"$or": [{"_id": pred_id}, {"id": pred_id}]})
+                query = {"$or": [{"_id": pred_id}, {"id": pred_id}]}
+            res = await asyncio.wait_for(db_instance._db["predictions"].delete_one(query), timeout=2.0)
             deleted_mongo = res.deleted_count > 0
         except Exception as e:
             logger.warning(f"MongoDB delete error: {e}")
 
     deleted_local = delete_storage_prediction_record(pred_id)
-    return (deleted_mongo or deleted_local), db_instance._is_connected
+    return (deleted_mongo or deleted_local), db_instance.is_connected
 
 async def purge_all_predictions() -> Tuple[int, bool]:
     """Clears all predictions from both MongoDB and local storage."""
     deleted_mongo_count = 0
-    if db_instance._is_connected and db_instance.client is not None and db_instance._db is not None:
+    if db_instance.is_connected and db_instance._db is not None:
         try:
-            res = await db_instance._db["predictions"].delete_many({})
+            res = await asyncio.wait_for(db_instance._db["predictions"].delete_many({}), timeout=2.0)
             deleted_mongo_count = res.deleted_count
         except Exception as e:
             logger.warning(f"MongoDB delete_many error: {e}")
 
     deleted_local_count = clear_all_storage_prediction_records()
     total_deleted = max(deleted_mongo_count, deleted_local_count)
-    return total_deleted, db_instance._is_connected
+    return total_deleted, db_instance.is_connected

@@ -13,7 +13,9 @@ router = APIRouter()
 logger = logging.getLogger("SentixPredictionsRoute")
 
 @router.get("/predictions", response_model=APIResponse[dict])
+@router.get("/predictions/", response_model=APIResponse[dict])
 @router.get("/history", response_model=APIResponse[dict])
+@router.get("/history/", response_model=APIResponse[dict])
 async def get_predictions(
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=10, ge=1, le=100),
@@ -108,7 +110,9 @@ async def delete_prediction(pred_id: str):
     )
 
 @router.delete("/predictions", response_model=APIResponse[dict])
+@router.delete("/predictions/", response_model=APIResponse[dict])
 @router.delete("/history", response_model=APIResponse[dict])
+@router.delete("/history/", response_model=APIResponse[dict])
 async def clear_all_predictions():
     """
     Clear all prediction records from both MongoDB and local persistence.

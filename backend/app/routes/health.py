@@ -15,14 +15,14 @@ async def health_check():
     Returns live health status of API and platform components without blocking or loading heavy models.
     Guaranteed to return in milliseconds to prevent Render healthcheck timeouts.
     """
-    # Check MongoDB with strict 1.0s timeout to never hang
+    # Check MongoDB safely without blocking if disconnected
     mongo_status = False
-    try:
-        if db_instance.client is not None:
-            await asyncio.wait_for(db_instance.client.admin.command('ping'), timeout=1.0)
+    if db_instance.is_connected and db_instance.client is not None:
+        try:
+            await asyncio.wait_for(db_instance.client.admin.command('ping'), timeout=0.5)
             mongo_status = True
-    except Exception:
-        mongo_status = False
+        except Exception:
+            mongo_status = False
 
     # Check ML Models status safely WITHOUT triggering heavy PyTorch/Transformers imports
     ml_status = False
@@ -49,6 +49,8 @@ async def health_check():
             "status": "healthy" if mongo_status else "operational",
             "api": True,
             "database": mongo_status,
+            "storage": "persistent_sqlite",
+            "database_type": "mongodb" if mongo_status else "sqlite_fallback",
             "models_loaded": ml_status,
             "device": device_name,
             "cuda_available": cuda_avail

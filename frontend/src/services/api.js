@@ -11,18 +11,30 @@ export const RENDER_BACKEND_URL = 'https://sentimend-analysis.onrender.com';
  * 2. In local development:
  *    - Use '/api' (proxied via Vite dev server) or local backend URL.
  */
+export const isLocalEnvironment = () => {
+  if (typeof window === 'undefined') return true;
+  const host = window.location.hostname;
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    /^192\.168\.\d+\.\d+$/.test(host) ||
+    /^10\.\d+\.\d+\.\d+$/.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(host)
+  );
+};
+
+export const LOCAL_BACKEND_URL = 'http://127.0.0.1:8000';
+
 export const getApiBaseUrl = () => {
   const isBrowser = typeof window !== 'undefined';
-  const isLocalhost = isBrowser && (
-    window.location.hostname === 'localhost' ||
-    window.location.hostname === '127.0.0.1' ||
-    window.location.hostname === '0.0.0.0'
-  );
+  const isLocal = isLocalEnvironment();
 
   const rawEnv = (import.meta.env.VITE_API_URL || import.meta.env.VITE_BACKEND_URL || '').trim();
 
   // On production domains (e.g. *.vercel.app, live sites):
-  if (isBrowser && !isLocalhost) {
+  if (isBrowser && !isLocal) {
     // Strictly sanitize: ignore any config that points to localhost/127.0.0.1
     if (rawEnv && !rawEnv.includes('localhost') && !rawEnv.includes('127.0.0.1') && !rawEnv.includes('0.0.0.0')) {
       const clean = rawEnv.replace(/\/+$/, '');
@@ -44,7 +56,7 @@ export const getApiBaseUrl = () => {
     return clean.endsWith('/api') ? clean : `${clean}/api`;
   }
 
-  if (isLocalhost) {
+  if (isLocal) {
     return '/api';
   }
 
@@ -61,7 +73,7 @@ const api = axios.create({
   },
 });
 
-// Response interceptor with auto-fallback for Vercel proxy timeouts / errors
+// Response interceptor with auto-fallback for both local dev proxy and Vercel remote proxy
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -69,15 +81,38 @@ api.interceptors.response.use(
     const isProxyTimeout = error.response && [500, 502, 503, 504].includes(error.response.status);
     const isNetworkError = !error.response && (error.code === 'ERR_NETWORK' || error.message?.includes('Network Error'));
 
-    // If using relative '/api' on a live deployed domain (e.g. Vercel) and the proxy failed:
+    // Case 1: Local development where Vite dev proxy returned 503 (backend starting up or proxy glitch)
+    // Retry once directly against the local FastAPI port 8000
+    if (
+      config &&
+      !config._isRetry &&
+      (isProxyTimeout || isNetworkError) &&
+      isLocalEnvironment() &&
+      (api.defaults.baseURL === '/api' || !api.defaults.baseURL.startsWith('http'))
+    ) {
+      config._isRetry = true;
+      const targetPath = config.url?.startsWith('/') ? config.url : `/${config.url || ''}`;
+      const directLocalUrl = `${LOCAL_BACKEND_URL}/api${targetPath}`;
+      try {
+        const retryRes = await axios({
+          ...config,
+          url: directLocalUrl,
+          baseURL: '',
+          timeout: 60000,
+        });
+        return retryRes;
+      } catch (retryLocalErr) {
+        // Continue to regular error handling
+      }
+    }
+
+    // Case 2: If using relative '/api' on a live deployed domain (e.g. Vercel) and the proxy failed:
     // Retry ONCE directly against the live Render backend URL
     if (
       config &&
       !config._isRetry &&
       (isProxyTimeout || isNetworkError) &&
-      typeof window !== 'undefined' &&
-      window.location.hostname !== 'localhost' &&
-      window.location.hostname !== '127.0.0.1' &&
+      !isLocalEnvironment() &&
       (api.defaults.baseURL === '/api' || !api.defaults.baseURL.startsWith('http'))
     ) {
       config._isRetry = true;
@@ -100,9 +135,16 @@ api.interceptors.response.use(
     }
 
     if (error.response) {
+      const serverMsg = error.response.data?.message || error.response.data?.detail;
+      if (serverMsg && typeof serverMsg === 'string') {
+        error.userMessage = serverMsg;
+        error.message = serverMsg;
+      }
       console.warn(`[API Error] ${error.config?.method?.toUpperCase()} ${error.config?.url} returned ${error.response.status}:`, error.response.data);
     } else if (error.request) {
-      console.error(`[API Network Error] Could not reach backend at ${api.defaults.baseURL || ''}${error.config?.url || ''}. Check backend connectivity or VITE_API_URL configuration.`);
+      error.userMessage = 'Could not reach SentimentAI backend. Please ensure the backend server is running.';
+      error.message = error.userMessage;
+      console.error(`[API Network Error] Could not reach backend at ${api.defaults.baseURL || ''}${error.config?.url || ''}. Check backend connectivity.`);
     } else {
       console.error('[API Setup Error]', error.message);
     }

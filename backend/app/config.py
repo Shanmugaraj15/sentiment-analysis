@@ -1,10 +1,27 @@
 import os
+import sys
 import json
+from pathlib import Path
 from typing import List, Union
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Ensure project root is in sys.path
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+# Locate .env file in root or CWD
+ENV_PATHS = [str(PROJECT_ROOT / ".env"), ".env"]
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore", env_file=".env")
+    model_config = SettingsConfigDict(
+        extra="ignore",
+        env_file=ENV_PATHS,
+        env_file_encoding="utf-8"
+    )
 
     PROJECT_NAME: str = "Sentix AI — Sentiment Intelligence Platform"
     VERSION: str = "1.0.0"

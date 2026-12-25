@@ -3,12 +3,18 @@ from fastapi import APIRouter
 from datetime import datetime
 from backend.app.schemas import APIResponse
 from backend.app.database import db_instance
-from backend.app.storage import get_storage_stats
+from backend.app.storage import (
+    get_storage_stats,
+    get_storage_sentiment_analytics,
+    get_storage_emotion_analytics,
+    get_storage_aspect_analytics
+)
 
 logger = logging.getLogger("SentixAnalytics")
 router = APIRouter()
 
 @router.get("/analytics/overview", response_model=APIResponse[dict])
+@router.get("/analytics/overview/", response_model=APIResponse[dict])
 async def get_analytics_overview():
     """
     Computes overall KPI statistics directly from MongoDB, with graceful fallback to local persistence.
@@ -46,7 +52,7 @@ async def get_analytics_overview():
                 "negative_percentage": round((neg_count / total) * 100, 1) if total > 0 else 0,
                 "neutral_percentage": round((neu_count / total) * 100, 1) if total > 0 else 0,
             },
-            message="Analytics overview computed"
+            message="Analytics overview computed from MongoDB cluster"
         )
     except Exception as e:
         logger.warning(f"Analytics overview falling back to local persistence: {e}")
@@ -57,24 +63,19 @@ async def get_analytics_overview():
         )
 
 @router.get("/analytics/sentiment", response_model=APIResponse[dict])
+@router.get("/analytics/sentiment/", response_model=APIResponse[dict])
 async def get_sentiment_analytics():
     """
     Returns sentiment breakdown and historical timeline distribution from MongoDB,
-    with graceful stateless fallback when MongoDB is unavailable or unconfigured.
+    with graceful fallback to persistent local storage when MongoDB is unavailable or unconfigured.
     """
-    default_sentiment = {
-        "distribution": {},
-        "trend": [],
-        "confidence_distribution": []
-    }
-
     try:
         db = db_instance.db
-        if db is None:
+        if db is None or not db_instance.is_connected:
             return APIResponse(
                 success=True,
-                data=default_sentiment,
-                message="Operating in stateless mode (no database connected)"
+                data=get_storage_sentiment_analytics(),
+                message="Sentiment analytics computed from persistent local storage"
             )
 
         # Group by sentiment
@@ -156,28 +157,29 @@ async def get_sentiment_analytics():
                 "trend": trend,
                 "confidence_distribution": confidence_distribution
             },
-            message="Sentiment analytics fetched"
+            message="Sentiment analytics fetched from MongoDB cluster"
         )
     except Exception as e:
-        logger.warning(f"Sentiment analytics falling back to stateless: {e}")
+        logger.warning(f"Sentiment analytics falling back to persistent local storage: {e}")
         return APIResponse(
             success=True,
-            data=default_sentiment,
-            message=f"Stateless mode active ({str(e)})"
+            data=get_storage_sentiment_analytics(),
+            message="Sentiment analytics computed from persistent local storage"
         )
 
 @router.get("/analytics/emotions", response_model=APIResponse[dict])
+@router.get("/analytics/emotions/", response_model=APIResponse[dict])
 async def get_emotion_analytics():
     """
-    Returns aggregated emotion classification statistics from MongoDB, with graceful stateless fallback.
+    Returns aggregated emotion classification statistics from MongoDB, with graceful fallback to local storage.
     """
     try:
         db = db_instance.db
-        if db is None:
+        if db is None or not db_instance.is_connected:
             return APIResponse(
                 success=True,
-                data={"emotions": []},
-                message="Operating in stateless mode (no database connected)"
+                data=get_storage_emotion_analytics(),
+                message="Emotion analytics computed from persistent local storage"
             )
 
         pipeline = [
@@ -189,7 +191,7 @@ async def get_emotion_analytics():
         emotions = []
         for item in emotions_res:
             emotions.append({
-                "emotion": item["_id"] or "Neutral",
+                "emotion": (item["_id"] or "Neutral").capitalize(),
                 "count": item["count"],
                 "avg_confidence": round(item.get("avg_confidence", 0.0), 4)
             })
@@ -197,28 +199,29 @@ async def get_emotion_analytics():
         return APIResponse(
             success=True,
             data={"emotions": emotions},
-            message="Emotion analytics fetched"
+            message="Emotion analytics fetched from MongoDB cluster"
         )
     except Exception as e:
-        logger.warning(f"Emotion analytics falling back to stateless: {e}")
+        logger.warning(f"Emotion analytics falling back to persistent local storage: {e}")
         return APIResponse(
             success=True,
-            data={"emotions": []},
-            message=f"Stateless mode active ({str(e)})"
+            data=get_storage_emotion_analytics(),
+            message="Emotion analytics computed from persistent local storage"
         )
 
 @router.get("/analytics/aspects", response_model=APIResponse[dict])
+@router.get("/analytics/aspects/", response_model=APIResponse[dict])
 async def get_aspect_analytics():
     """
-    Returns aggregated aspect-based sentiment data from MongoDB, with graceful stateless fallback.
+    Returns aggregated aspect-based sentiment data from MongoDB, with graceful fallback to local storage.
     """
     try:
         db = db_instance.db
-        if db is None:
+        if db is None or not db_instance.is_connected:
             return APIResponse(
                 success=True,
-                data={"aspects": []},
-                message="Operating in stateless mode (no database connected)"
+                data=get_storage_aspect_analytics(),
+                message="Aspect analytics computed from persistent local storage"
             )
 
         pipeline = [
@@ -252,12 +255,12 @@ async def get_aspect_analytics():
         return APIResponse(
             success=True,
             data={"aspects": aspects},
-            message="Aspect analytics fetched"
+            message="Aspect analytics fetched from MongoDB cluster"
         )
     except Exception as e:
-        logger.warning(f"Aspect analytics falling back to stateless: {e}")
+        logger.warning(f"Aspect analytics falling back to persistent local storage: {e}")
         return APIResponse(
             success=True,
-            data={"aspects": []},
-            message=f"Stateless mode active ({str(e)})"
+            data=get_storage_aspect_analytics(),
+            message="Aspect analytics computed from persistent local storage"
         )

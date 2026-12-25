@@ -1,4 +1,6 @@
 import os
+import sys
+from pathlib import Path
 import threading
 import logging
 from contextlib import asynccontextmanager
@@ -6,11 +8,26 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from backend.app.config import settings
-from backend.app.database import connect_to_mongo, close_mongo_connection
-from backend.app.middleware import LoggingAndTimingMiddleware
-from backend.app.routes import health, predict, predictions, analytics, models
+# Ensure project root is in sys.path
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+try:
+    from backend.app.config import settings
+    from backend.app.database import connect_to_mongo, close_mongo_connection
+    from backend.app.middleware import LoggingAndTimingMiddleware
+    from backend.app.routes import health, predict, predictions, analytics, models
+except ImportError:
+    from app.config import settings
+    from app.database import connect_to_mongo, close_mongo_connection
+    from app.middleware import LoggingAndTimingMiddleware
+    from app.routes import health, predict, predictions, analytics, models
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,6 +78,22 @@ app.add_middleware(
 )
 
 # Custom Exception Handlers
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    origin = request.headers.get("origin", "*")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "success": False,
+            "message": str(exc.detail),
+            "detail": exc.detail
+        },
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true"
+        }
+    )
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     origin = request.headers.get("origin", "*")
@@ -110,6 +143,8 @@ app.include_router(models.router, prefix=settings.API_PREFIX, tags=["Model Perfo
 app.include_router(models.router, tags=["Model Performance"])
 
 @app.get("/")
+@app.get("/api")
+@app.get("/api/")
 async def root():
     return {
         "name": settings.PROJECT_NAME,
